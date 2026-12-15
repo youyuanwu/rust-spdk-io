@@ -1,6 +1,10 @@
 name: build
 
-on: [push, pull_request]
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['**']
 
 jobs:
   build:
@@ -140,15 +144,17 @@ jobs:
         run: |
           ssh-keygen -t rsa -b 4096 -f ~/.ssh/id_rsa -N ""
 
-      - name: Provision test VM (software emulation)
+      - name: Provision test VM with KVM
         working-directory: tests/infra
-        run: ./start-vm.sh --no-kvm -y
+        run: |
+          virsh --connect qemu:///system domcapabilities --virttype kvm --arch x86_64 > /dev/null
+          ./start-vm.sh -y
 
       - name: Wait for VM to boot
         env:
           LIBVIRT_DEFAULT_URI: qemu:///system
         run: |
-          echo "Waiting for VM to get DHCP lease (this may take a while without KVM)..."
+          echo "Waiting for VM to get DHCP lease..."
           for i in {1..60}; do
             if virsh net-dhcp-leases default | grep -q "test-vm"; then
               echo "VM has DHCP lease"
@@ -197,4 +203,4 @@ jobs:
       - name: Destroy test VM
         if: always()
         working-directory: tests/infra
-        run: ./destroy-vm.sh --no-kvm -y
+        run: ./destroy-vm.sh -y
