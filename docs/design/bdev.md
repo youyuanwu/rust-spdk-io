@@ -51,8 +51,7 @@ impl Bdev {
 /// # Thread Safety
 /// `!Send + !Sync` - must stay on opening thread for close.
 pub struct BdevDesc {
-    ptr: NonNull<spdk_bdev_desc>,
-    _marker: PhantomData<*mut ()>,
+    // Private, thread-affine descriptor ownership.
 }
 
 impl BdevDesc {
@@ -61,6 +60,9 @@ impl BdevDesc {
     
     /// Get the underlying bdev.
     pub fn bdev(&self) -> Bdev;
+
+    /// Submit and await a whole-device durability barrier.
+    pub async fn flush(&self) -> Result<()>;
     
     /// Async read operation.
     pub async fn read(
@@ -81,12 +83,12 @@ impl BdevDesc {
     ) -> Result<()>;
 }
 
-impl Drop for BdevDesc {
-    fn drop(&mut self) {
-        unsafe { spdk_bdev_close(self.ptr.as_ptr()) };
-    }
-}
 ```
+
+`Bdev::supports_flush()` is a synchronous capability query. `desc.flush().await`
+submits on the opening SPDK thread and yields while pending. The owner must
+continue driving completions. An accepted flush retains the descriptor and
+its own channel until native completion, even if the future is dropped.
 
 ## Creating Bdevs
 

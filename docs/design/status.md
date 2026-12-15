@@ -16,9 +16,11 @@
 | - `SpdkEnv` | ✅ | Environment guard with RAII cleanup |
 | - `SpdkEnvBuilder` | ✅ | Full configuration: name, core_mask, mem_size, shm_id, no_pci, no_huge, main_core |
 | - `SpdkApp` | ✅ | Full application framework via `spdk_app_start()` |
+| - Application-owned signals | ✅ | No SPDK signal handlers; drain work, then call `SpdkApp::stop()` or let the `run_async` future return |
 | - `SpdkAppBuilder` | ✅ | Builder for app: name, config_file, json_data, reactor_mask, rpc_addr, mem_size_mb, no_pci, no_huge, `run()`, `run_async()` |
 | - `Bdev` | ✅ | Block device handle with lookup by name |
-| - `BdevDesc` | ✅ | Open bdev descriptor with async `read()` and `write()` |
+| - `BdevDesc` | ✅ | Open bdev descriptor with async `read()` / `write()` and async owner-thread `flush()` |
+| - `Blobstore` / `Blob` | ✅ | Owner-thread async mount/unload, cached open/close, resize, metadata sync, super blob operations and owned DMA I/O |
 | - `DmaBuf` | ✅ | DMA-capable buffer allocation via `spdk_dma_malloc()` |
 | - `Completion` | ✅ | Callback-to-future utilities for async I/O |
 | - `block_on` | ✅ | Block on futures while polling SPDK thread |
@@ -53,7 +55,6 @@
 
 | Component | Notes |
 |-----------|-------|
-| `Blobstore` / `Blob` | Blobstore API |
 | Better error context | Error spans for debugging |
 | Tracing/metrics | Observability integration |
 | Runtime wrappers | Optional Tokio/smol convenience |

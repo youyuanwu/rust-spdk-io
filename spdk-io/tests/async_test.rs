@@ -2,11 +2,15 @@
 //!
 //! Tests run_async and spdk_poller integration.
 
-use spdk_io::{Bdev, DmaBuf, Result, SpdkApp};
-use std::sync::atomic::{AtomicBool, Ordering};
+use signal_hook::consts::{SIGINT, SIGTERM};
+use spdk_io::{Bdev, DmaBuf, SpdkApp};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 #[test]
-fn test_run_async() -> Result<()> {
+fn test_run_async() -> Result<(), Box<dyn std::error::Error>> {
     static CALLBACK_RAN: AtomicBool = AtomicBool::new(false);
 
     let config = r#"{
@@ -41,7 +45,11 @@ fn test_run_async() -> Result<()> {
         eprintln!("run_async test completed!");
     }
 
-    let result = SpdkApp::builder()
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let terminated = Arc::new(AtomicBool::new(false));
+    let int_handler = signal_hook::flag::register(SIGINT, interrupted.clone())?;
+    let term_handler = signal_hook::flag::register(SIGTERM, terminated.clone())?;
+    SpdkApp::builder()
         .name("test_run_async")
         .json_data(config)
         .no_pci(true)
@@ -50,8 +58,20 @@ fn test_run_async() -> Result<()> {
         .run_async(|| async {
             CALLBACK_RAN.store(true, Ordering::SeqCst);
             app_main().await;
-        });
+            signal_hook::low_level::raise(SIGINT).expect("raise SIGINT");
+            signal_hook::low_level::raise(SIGTERM).expect("raise SIGTERM");
+        })?;
 
+    signal_hook::low_level::unregister(int_handler);
+    signal_hook::low_level::unregister(term_handler);
     assert!(CALLBACK_RAN.load(Ordering::SeqCst), "Callback did not run");
-    result
+    assert!(
+        interrupted.load(Ordering::SeqCst),
+        "caller did not receive SIGINT"
+    );
+    assert!(
+        terminated.load(Ordering::SeqCst),
+        "caller did not receive SIGTERM"
+    );
+    Ok(())
 }

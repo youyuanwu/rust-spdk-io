@@ -44,6 +44,7 @@
 use std::ffi::{CStr, CString, c_void};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
+use std::rc::Rc;
 
 use spdk_io_sys::*;
 
@@ -109,6 +110,16 @@ impl Bdev {
         unsafe { spdk_bdev_get_num_blocks(self.ptr.as_ptr()) }
     }
 
+    /// Whether this device accepts explicit flush requests.
+    pub fn supports_flush(&self) -> bool {
+        unsafe {
+            spdk_bdev_io_type_supported(
+                self.ptr.as_ptr(),
+                spdk_bdev_io_type_SPDK_BDEV_IO_TYPE_FLUSH,
+            )
+        }
+    }
+
     /// Get the total size in bytes.
     pub fn size_bytes(&self) -> u64 {
         self.block_size() as u64 * self.num_blocks()
@@ -144,8 +155,8 @@ impl Bdev {
 
         NonNull::new(desc)
             .map(|ptr| BdevDesc {
-                ptr,
-                _marker: PhantomData,
+                handle: Rc::new(Descriptor(ptr)),
+                owner: unsafe { spdk_get_thread() },
             })
             .ok_or(Error::InvalidArgument("null descriptor".into()))
     }
@@ -193,19 +204,73 @@ impl Clone for Bdev {
 ///
 /// # Drop
 ///
-/// Automatically closes the descriptor when dropped.
+/// The native descriptor closes after the handle and any submitted flushes release it.
 pub struct BdevDesc {
-    ptr: NonNull<spdk_bdev_desc>,
-    _marker: PhantomData<*mut ()>, // !Send + !Sync
+    handle: Rc<Descriptor>,
+    owner: *mut spdk_thread,
+}
+
+struct Descriptor(NonNull<spdk_bdev_desc>);
+
+impl Drop for Descriptor {
+    fn drop(&mut self) {
+        unsafe { spdk_bdev_close(self.0.as_ptr()) };
+    }
+}
+
+struct FlushRequest {
+    channel: IoChannel,
+    _descriptor: Rc<Descriptor>,
+    done: CompletionSender<()>,
 }
 
 impl BdevDesc {
+    /// Flush the whole device. The owner reactor must drive native completion.
+    /// Dropping the future after submission abandons the result, not the flush.
+    /// A successful write or Blobstore metadata sync is not a substitute.
+    pub async fn flush(&self) -> Result<()> {
+        let current = crate::SpdkThread::get_current().ok_or(Error::NotInitialized)?;
+        if current.as_ptr() != self.owner {
+            return Err(Error::InvalidArgument(
+                "not on the bdev descriptor's owner thread".into(),
+            ));
+        }
+        let bdev = self.bdev();
+        if !bdev.supports_flush() {
+            return Err(Error::Unsupported("bdev flush"));
+        }
+        let (done, rx) = completion();
+        let request = Box::new(FlushRequest {
+            channel: self.get_io_channel()?,
+            _descriptor: Rc::clone(&self.handle),
+            done,
+        });
+        let channel = request.channel.as_ptr();
+        let ctx = Box::into_raw(request);
+        let rc = unsafe {
+            spdk_bdev_flush_blocks(
+                self.as_ptr(),
+                channel,
+                0,
+                bdev.num_blocks(),
+                Some(flush_complete),
+                ctx.cast(),
+            )
+        };
+        if rc != 0 {
+            // Rejected submissions do not invoke the callback.
+            drop(unsafe { Box::from_raw(ctx) });
+            return Err(Error::from_rc(rc));
+        }
+        rx.await
+    }
+
     /// Get an I/O channel for this descriptor on the current thread.
     ///
     /// I/O channels are per-thread and must be used on the thread that
     /// created them.
     pub fn get_io_channel(&self) -> Result<IoChannel> {
-        let ch = unsafe { spdk_bdev_get_io_channel(self.ptr.as_ptr()) };
+        let ch = unsafe { spdk_bdev_get_io_channel(self.as_ptr()) };
         NonNull::new(ch)
             .map(IoChannel::from_ptr)
             .ok_or(Error::ChannelAlloc)
@@ -213,7 +278,7 @@ impl BdevDesc {
 
     /// Get the underlying bdev.
     pub fn bdev(&self) -> Bdev {
-        let bdev_ptr = unsafe { spdk_bdev_desc_get_bdev(self.ptr.as_ptr()) };
+        let bdev_ptr = unsafe { spdk_bdev_desc_get_bdev(self.as_ptr()) };
         Bdev {
             ptr: NonNull::new(bdev_ptr).expect("descriptor has null bdev"),
             _marker: PhantomData,
@@ -222,7 +287,7 @@ impl BdevDesc {
 
     /// Get the raw pointer.
     pub fn as_ptr(&self) -> *mut spdk_bdev_desc {
-        self.ptr.as_ptr()
+        self.handle.0.as_ptr()
     }
 
     /// Read data from the bdev.
@@ -261,7 +326,7 @@ impl BdevDesc {
 
         let rc = unsafe {
             spdk_bdev_read(
-                self.ptr.as_ptr(),
+                self.as_ptr(),
                 channel.as_ptr(),
                 buf.as_mut_ptr() as *mut c_void,
                 offset,
@@ -316,7 +381,7 @@ impl BdevDesc {
 
         let rc = unsafe {
             spdk_bdev_write(
-                self.ptr.as_ptr(),
+                self.as_ptr(),
                 channel.as_ptr(),
                 buf.as_ptr() as *mut c_void,
                 offset,
@@ -334,11 +399,14 @@ impl BdevDesc {
     }
 }
 
-impl Drop for BdevDesc {
-    fn drop(&mut self) {
-        // Must be called on the same thread as open
-        unsafe { spdk_bdev_close(self.ptr.as_ptr()) };
-    }
+unsafe extern "C" fn flush_complete(io: *mut spdk_bdev_io, success: bool, ctx: *mut c_void) {
+    // SPDK completes on the submitting thread. Free the I/O before releasing
+    // its channel and descriptor, even if the Rust waiter no longer exists.
+    unsafe { spdk_bdev_free_io(io) };
+    let request = unsafe { Box::from_raw(ctx.cast::<FlushRequest>()) };
+    request
+        .done
+        .complete(if success { Ok(()) } else { Err(Error::IoError) });
 }
 
 /// Bdev I/O completion callback.

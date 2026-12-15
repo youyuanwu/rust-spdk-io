@@ -32,6 +32,10 @@ pub enum Error {
     #[error("I/O operation failed")]
     IoError,
 
+    /// The backing device does not implement this operation.
+    #[error("unsupported operation: {0}")]
+    Unsupported(&'static str),
+
     /// Device not found
     #[error("Device not found: {0}")]
     DeviceNotFound(String),
@@ -51,6 +55,10 @@ pub enum Error {
     /// Operation was cancelled
     #[error("Operation cancelled")]
     Cancelled,
+
+    /// An immediate operation would overlap an outstanding request.
+    #[error("operation pending; await wait_idle before retrying")]
+    OperationPending,
 
     /// Thread panicked
     #[error("Thread panicked")]
@@ -94,6 +102,22 @@ impl Error {
             Error::Os(-rc)
         } else {
             Error::Os(rc)
+        }
+    }
+}
+
+impl From<Error> for std::io::Error {
+    fn from(error: Error) -> Self {
+        use std::io::ErrorKind;
+        match error {
+            Error::Os(rc) => Self::from_raw_os_error(rc.saturating_abs()),
+            Error::InvalidArgument(_) | Error::NulError(_) => {
+                Self::new(ErrorKind::InvalidInput, error)
+            }
+            Error::DeviceNotFound(_) => Self::new(ErrorKind::NotFound, error),
+            Error::Unsupported(_) => Self::new(ErrorKind::Unsupported, error),
+            Error::OperationPending => Self::new(ErrorKind::WouldBlock, error),
+            other => Self::other(other),
         }
     }
 }

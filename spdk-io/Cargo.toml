@@ -15,6 +15,7 @@ thiserror.workspace = true
 futures-channel.workspace = true
 
 [dev-dependencies]
+signal-hook.workspace = true
 futures-task.workspace = true
 futures.workspace = true
 futures-lite.workspace = true

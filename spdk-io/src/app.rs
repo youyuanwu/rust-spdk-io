@@ -10,7 +10,10 @@
 //! - All SPDK subsystems (bdev, nvmf, etc.)  
 //! - JSON configuration loading for bdevs
 //! - Reactor/poller infrastructure
-//! - Signal handling and graceful shutdown
+//!
+//! The caller owns OS signal handling. Install any handlers before starting the
+//! app. On shutdown, drain the work loop and call [`SpdkApp::stop`], or return
+//! from the future passed to [`SpdkAppBuilder::run_async`].
 //!
 //! # Example
 //!
@@ -31,6 +34,7 @@
 
 use std::ffi::{CString, c_void};
 use std::future::Future;
+use std::sync::{Mutex, TryLockError};
 
 use spdk_io_sys::*;
 
@@ -61,7 +65,7 @@ impl SpdkApp {
     /// Signal SPDK to shut down gracefully.
     ///
     /// This kicks off the shutdown process and returns immediately.
-    /// Once shutdown is complete, `run()` or `block_on()` will return.
+    /// Once shutdown is complete, `run()` returns. This does not cancel a user future.
     ///
     /// # Arguments
     /// * `rc` - Return code (0 for success)
@@ -74,10 +78,7 @@ impl SpdkApp {
         Self::stop_with_code(0);
     }
 
-    /// Start the shutdown process.
-    ///
-    /// This is typically called by signal handlers, but can be called
-    /// directly for applications managing their own shutdown.
+    /// Programmatically request shutdown on the app thread.
     pub fn start_shutdown() {
         unsafe { spdk_app_start_shutdown() };
     }
@@ -259,7 +260,9 @@ impl SpdkAppBuilder {
     /// The callback runs on the main SPDK reactor thread after all
     /// subsystems are initialized and JSON config is loaded.
     ///
-    /// Call [`SpdkApp::stop()`] from within the callback to signal shutdown.
+    /// SPDK does not install OS signal handlers. Returning from this startup
+    /// callback leaves the reactor running; call [`SpdkApp::stop()`] after
+    /// draining work, either here or from a later event.
     ///
     /// # Example
     ///
@@ -284,6 +287,13 @@ impl SpdkAppBuilder {
         let config_file_cstr = self.config_file.as_deref().map(CString::new).transpose()?;
         let reactor_mask_cstr = self.reactor_mask.as_deref().map(CString::new).transpose()?;
         let rpc_addr_cstr = self.rpc_addr.as_deref().map(CString::new).transpose()?;
+        // SPDK has one process-wide app; a second run must not enter native startup.
+        static APP: Mutex<()> = Mutex::new(());
+        let _running = match APP.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return Err(Error::AlreadyInitialized),
+            Err(e) => return Err(Error::EnvInit(e.to_string())),
+        };
 
         // Wrap the closure in a struct so we can pass a thin pointer through C
         let wrapper = Box::new(CallbackWrapper { func: Box::new(f) });
@@ -323,6 +333,7 @@ impl SpdkAppBuilder {
             }
             opts.no_pci = self.no_pci;
             opts.no_huge = self.no_huge;
+            opts.disable_signal_handlers = true;
 
             if let Some(level) = self.log_level {
                 opts.print_level = level as i32;
