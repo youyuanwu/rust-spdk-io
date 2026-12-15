@@ -7,7 +7,7 @@ Terraform configuration for provisioning QEMU/KVM virtual machines using the lib
 - **Ubuntu 24.04 LTS** (Noble) cloud image
 - **NVMe emulation** via QEMU command-line passthrough (appears as `/dev/nvme0n1`)
 - **Cloud-init** for automatic SSH key configuration
-- **KVM acceleration** with fallback to software emulation (`--no-kvm`)
+- **KVM acceleration** is required in CI; local runs can opt into software emulation with `--no-kvm`.
 - **CMake integration** for build system targets
 
 ## Prerequisites
@@ -25,7 +25,7 @@ Terraform configuration for provisioning QEMU/KVM virtual machines using the lib
 
 3. **Verify KVM is working:**
    ```bash
-   virsh list --all
+   virsh --connect qemu:///system domcapabilities --virttype kvm --arch x86_64
    ```
 
 4. **Create the default storage pool** (if it doesn't exist):
