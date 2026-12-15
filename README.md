@@ -8,7 +8,8 @@ High-level async Rust bindings for [SPDK](https://spdk.io/) (Storage Performance
 
 - **Async/await I/O** - No manual callback management
 - **Runtime-agnostic** - Works with Tokio, smol, async-executor, or any local executor
-- **Block device API** - `Bdev`, `BdevDesc` for bdev read/write
+- **Block device API** - `Bdev`, `BdevDesc` for bdev read/write and explicit whole-device flush
+- **Blobstore API** - format/load on the current SPDK thread, explicit unload, blob lifecycle and metadata, and I/O using owned DMA buffers
 - **Direct NVMe API** - `NvmeController`, `NvmeQpair` for low-level NVMe access
 - **Multi-core I/O** - `SpdkEvent` for dispatching work across reactor cores
 - **Safe wrappers** - RAII resource management, Rust safety over raw FFI
@@ -76,6 +77,11 @@ sudo -E cargo test --package spdk-io --test nvmf_test
 
 ## Quick Example
 
+`SpdkApp` does not install OS signal handlers. Long-running applications
+should register their own before startup and use them to notify the work loop.
+After draining, call `SpdkApp::stop()` with `run`, or simply return from the
+`run_async` future as below.
+
 ```rust
 use spdk_io::{SpdkApp, Bdev, DmaBuf};
 
@@ -102,7 +108,6 @@ fn main() {
             desc.write(&channel, &buf, 0, 512).await.unwrap();
             desc.read(&channel, &mut buf, 0, 512).await.unwrap();
 
-            SpdkApp::stop();
         })
         .unwrap();
 }

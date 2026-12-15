@@ -36,6 +36,7 @@
 
 pub mod app;
 pub mod bdev;
+pub mod blob;
 pub mod channel;
 pub mod complete;
 pub mod dma;
@@ -50,6 +51,7 @@ pub mod thread;
 // Re-exports
 pub use app::{SpdkApp, SpdkAppBuilder};
 pub use bdev::{Bdev, BdevDesc};
+pub use blob::{Blob, Blobstore};
 pub use channel::IoChannel;
 pub use complete::{CompletionReceiver, CompletionSender, block_on, completion, io_completion};
 pub use dma::DmaBuf;

@@ -63,7 +63,10 @@ Most SPDK applications should use the **SPDK Application Framework** which handl
 2. All subsystem initialization (bdev, nvmf, etc.)
 3. JSON configuration loading (bdevs, etc.)
 4. Reactor/poller infrastructure
-5. Signal handling and graceful shutdown
+5. Explicit shutdown. SPDK's signal handlers are disabled; the application
+   installs its own handlers before startup if needed and tells its work loop
+   to drain. `run` requires an explicit `SpdkApp::stop()`; `run_async` calls
+   it after the user future returns.
 
 ### SpdkApp vs SpdkEnv
 

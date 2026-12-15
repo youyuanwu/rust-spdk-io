@@ -31,12 +31,6 @@ impl Drop for DmaBuf {
 All SPDK resources implement `Drop` for RAII cleanup:
 
 ```rust
-impl Drop for BdevDesc {
-    fn drop(&mut self) {
-        unsafe { spdk_bdev_close(self.ptr) };
-    }
-}
-
 impl Drop for IoChannel {
     fn drop(&mut self) {
         unsafe { spdk_put_io_channel(self.ptr) };
@@ -84,11 +78,29 @@ impl BdevDesc {
     pub fn get_io_channel(&self) -> Result<IoChannel>;
 }
 
-impl Blobstore {
-    /// Allocate thread-local I/O channel for this blobstore
-    pub fn alloc_io_channel(&self) -> Result<IoChannel>;
-}
 ```
+
+Await `Blobstore::format` or `Blobstore::load` to obtain an owned mount. They
+capture the current SPDK thread ID and fail if there is no current thread.
+Native operations check that same ID at runtime; the Rust type does not
+encode the reactor lifetime. Call `store.unload().await` on the mounting thread
+before stopping it. This consumes the handle and reports teardown errors;
+`Drop` starts cleanup without waiting. The owner reactor must keep running for
+callbacks to finish; drop is not a shutdown barrier.
+The store owns its blob I/O channel; a borrowed `Blob` cannot be used after
+close/unload or paired with another store's channel.
+`Blob::read` and `Blob::write` **submit immediately**, in I/O units, and return
+a completion receiver. On success it returns the original `DmaBuf`. Dropping
+the receiver discards the result, not the native request: the callback owns
+the buffer through completion. Callback-based metadata methods await prior
+work without polling the reactor themselves. Open and close callbacks update
+the handle cache even if their waiter was dropped. Synchronous getters, xattr
+access and immediate data submissions report `OperationPending` while a request
+is outstanding; await its receiver or `wait_idle()` before using them again.
+An abandoned write is not a durability acknowledgement. `sync_metadata().await` persists blob metadata;
+`BdevDesc::flush().await` waits for a separate, explicit device flush. The native
+request holds its channel and a reference to the open descriptor, so abandoning
+the future neither frees those resources early nor acknowledges durability.
 
 ## Error Handling
 
