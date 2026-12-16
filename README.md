@@ -26,21 +26,21 @@ spdk-io/
 
 ## Prerequisites
 
-SPDK must be installed and accessible via `pkg-config`. The library links statically against SPDK.
+The SDK build pins SPDK v26.09 with bundled DPDK 26.03.0. SPDK must be
+accessible via `pkg-config`; the Rust library links against it statically.
 
 ### Install SPDK (Ubuntu/Debian)
 
 ```bash
 # Option 1: Use pre-built package (if available)
-sudo dpkg -i spdk_26.01-1_amd64.deb
+sudo dpkg -i spdk_26.09_amd64.deb
 
-# Option 2: Build from source
-git clone https://github.com/spdk/spdk.git --recursive
-cd spdk
-./scripts/pkgdep.sh
-./configure --with-shared --prefix=/opt/spdk
-make -j$(nproc)
-sudo make install
+# Option 2: Build the pinned SDK from this repository
+cmake -S . -B build
+sudo cmake --build build --target spdk_pkgdep
+cmake --build build --target configure_spdk
+cmake --build build --target spdk_deb --parallel 2
+sudo cmake --build build --target spdk_install
 ```
 
 Ensure `PKG_CONFIG_PATH` includes SPDK:
@@ -55,6 +55,10 @@ configure a separate build directory with `cmake -S . -B build-ocf -DSPDK_WITH_O
 then build the `configure_spdk` and `spdk_deb` targets there. This makes
 the module available; applications must link it and create an OCF bdev to
 actually enable caching.
+
+SPDK v26.09 takes NVMe-oF subsystem serial and model numbers at creation.
+Pass them in `NvmfSubsystemOpts` to `create_subsystem`; the post-creation
+`set_serial_number` and `set_model_number` methods are no longer available.
 
 ```bash
 cargo build

@@ -62,7 +62,7 @@ jobs:
       uses: actions/upload-artifact@v7
       with:
         name: spdk-deb
-        path: build/spdk_26.01_amd64.deb
+        path: build/spdk_26.09_amd64.deb
         if-no-files-found: error
         retention-days: 2
 

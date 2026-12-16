@@ -7,7 +7,6 @@
 # Provides target:
 #   spdk_deb - Creates .deb package (depends on build_spdk)
 
-set(SPDK_VERSION "26.01")
 set(SPDK_PKG_DIR ${CMAKE_CURRENT_BINARY_DIR}/spdk-pkg)
 set(SPDK_PKG_TEMPLATES_DIR ${CMAKE_CURRENT_LIST_DIR}/pkg)
 
@@ -19,7 +18,7 @@ configure_file(
 )
 
 if(SPDK_WITH_OCF)
-    # SPDK 26.01 lists spdk_ocfenv in spdk_bdev_modules.pc, but its install target is empty.
+    # SPDK lists spdk_ocfenv in spdk_bdev_modules.pc, but its install target is empty.
     execute_process(
         COMMAND ${spdk_SOURCE_DIR}/scripts/pc.sh /opt/spdk /opt/spdk/lib ocfenv
                 ${SPDK_VERSION} "spdk_env_dpdk spdk_log spdk_util" ""

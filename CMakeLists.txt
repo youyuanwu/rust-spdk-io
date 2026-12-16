@@ -15,13 +15,12 @@ else()
   set(SPDK_OCF_ARG --without-ocf)
 endif()
 
-# SPDK v26.01 uses DPDK 25.11.0 (spdk-25.11 fork branch)
-# DPDK commit: e01bfcd05fe39f628392c8b29b880f5692de2224
+# SPDK v26.09 bundles DPDK 26.03.0.
 message(STATUS "Fetching SPDK source code...")
 FetchContent_Declare(
   spdk
   GIT_REPOSITORY https://github.com/spdk/spdk.git
-  GIT_TAG        2ef883ef96e79c3cc16da02f667a7a58c2453f2f # v26.01
+  GIT_TAG        0bbb7fe4dccfb31e8d446da8822360704949d1e9 # v26.09
   GIT_SHALLOW    TRUE
   GIT_SUBMODULES ${SPDK_SUBMODULES}
   GIT_PROGRESS TRUE
@@ -31,28 +30,11 @@ FetchContent_MakeAvailable(spdk)
 message(STATUS "SPDK source code fetched to: ${spdk_SOURCE_DIR}")
 message(STATUS "SPDK build directory: ${spdk_BINARY_DIR}")
 
-# Apply SPDK patches (idempotent - checks if already applied)
-set(SPDK_PATCH_FILE ${CMAKE_CURRENT_SOURCE_DIR}/patches/spdk-v26.01.patch)
-set(SPDK_PATCH_MARKER ${spdk_SOURCE_DIR}/.spdk-patched)
-
-if(EXISTS ${SPDK_PATCH_FILE} AND NOT EXISTS ${SPDK_PATCH_MARKER})
-  message(STATUS "Applying SPDK patches...")
-  # Remove version.py if it exists (patch creates it, but it might exist from a previous partial apply)
-  file(REMOVE ${spdk_SOURCE_DIR}/python/spdk/version.py)
-  execute_process(
-    COMMAND patch -p1 --forward -i ${SPDK_PATCH_FILE}
-    WORKING_DIRECTORY ${spdk_SOURCE_DIR}
-    RESULT_VARIABLE PATCH_RESULT
-  )
-  if(PATCH_RESULT EQUAL "0")
-    file(WRITE ${SPDK_PATCH_MARKER} "Patched with ${SPDK_PATCH_FILE}\n")
-    message(STATUS "SPDK patches applied successfully")
-  else()
-    message(WARNING "Patch may have already been applied or failed: ${PATCH_RESULT}")
-  endif()
-elseif(EXISTS ${SPDK_PATCH_MARKER})
-  message(STATUS "SPDK patches already applied, skipping")
-endif()
+file(STRINGS "${spdk_SOURCE_DIR}/VERSION" SPDK_RELEASE LIMIT_COUNT 1)
+string(REGEX REPLACE "\\.0$" "" SPDK_VERSION "${SPDK_RELEASE}")
+# pkgdep resolves Python metadata before SPDK's makefile can generate version.py.
+file(CONFIGURE OUTPUT "${spdk_SOURCE_DIR}/python/spdk/version.py"
+     CONTENT "__version__ = '@SPDK_RELEASE@'\n" @ONLY)
 
 # Run manually:
 add_custom_target(spdk_pkgdep
@@ -95,7 +77,7 @@ else()
   set(SPDK_CC_ENV "")
 endif()
 
-# Use system DPDK 25.11.0 (detected via pkg-config)
+# --without-dpdk selects SPDK's bundled DPDK rather than an external installation.
 # Use --target-arch=nehalem for broad compatibility (SSE4.2). QEMU TCG can emulate this.
 # ISA-L is only used by crypto module (disabled via --without-crypto), so no libisal dependency
 # Note: SPDK does not support true out-of-tree builds - must build in source directory
