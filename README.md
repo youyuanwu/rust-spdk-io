@@ -43,6 +43,9 @@ cmake --build build --target spdk_deb --parallel 2
 sudo cmake --build build --target spdk_install
 ```
 
+The Debian package stages SPDK's native SDK and its bundled dependencies
+under `/opt/spdk`; it does not install SPDK's Python package.
+
 Ensure `PKG_CONFIG_PATH` includes SPDK:
 ```bash
 export PKG_CONFIG_PATH=/opt/spdk/lib/pkgconfig:$PKG_CONFIG_PATH
