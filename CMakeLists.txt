@@ -6,6 +6,15 @@ add_subdirectory(tests)
 
 include(FetchContent)
 
+option(SPDK_WITH_OCF "Build the SPDK OCF caching bdev module" OFF)
+set(SPDK_SUBMODULES libvfio-user dpdk isa-l isa-l-crypto)
+if(SPDK_WITH_OCF)
+  list(APPEND SPDK_SUBMODULES ocf)
+  set(SPDK_OCF_ARG --with-ocf)
+else()
+  set(SPDK_OCF_ARG --without-ocf)
+endif()
+
 # SPDK v26.01 uses DPDK 25.11.0 (spdk-25.11 fork branch)
 # DPDK commit: e01bfcd05fe39f628392c8b29b880f5692de2224
 message(STATUS "Fetching SPDK source code...")
@@ -14,7 +23,7 @@ FetchContent_Declare(
   GIT_REPOSITORY https://github.com/spdk/spdk.git
   GIT_TAG        2ef883ef96e79c3cc16da02f667a7a58c2453f2f # v26.01
   GIT_SHALLOW    TRUE
-  GIT_SUBMODULES libvfio-user dpdk isa-l isa-l-crypto
+  GIT_SUBMODULES ${SPDK_SUBMODULES}
   GIT_PROGRESS TRUE
 )
 FetchContent_MakeAvailable(spdk)
@@ -94,7 +103,7 @@ add_custom_target(configure_spdk
     COMMAND ${CMAKE_COMMAND} -E env ${SPDK_CC_ENV} ./configure 
       --prefix=/opt/spdk
       --with-shared --without-rdma --without-fio --without-rbd 
-      --without-dpdk --without-ocf --without-crypto 
+      --without-dpdk ${SPDK_OCF_ARG} --without-crypto
       --disable-tests --disable-unit-tests --target-arch=nehalem
     WORKING_DIRECTORY ${spdk_SOURCE_DIR}
     COMMENT "Configuring SPDK"
