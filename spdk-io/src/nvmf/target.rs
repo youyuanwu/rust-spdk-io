@@ -125,13 +125,13 @@ impl NvmfTarget {
         opts: super::opts::NvmfSubsystemOpts,
     ) -> Result<NvmfSubsystem> {
         let nqn_cstr = CString::new(nqn)?;
-
+        let native_opts = opts.to_native()?;
         let subsystem = unsafe {
-            spdk_nvmf_subsystem_create(
+            spdk_nvmf_subsystem_create_ext(
                 self.ptr.as_ptr(),
                 nqn_cstr.as_ptr(),
-                spdk_nvmf_subtype_SPDK_NVMF_SUBTYPE_NVME,
-                0, // num_ns - will add later
+                native_opts.type_,
+                &native_opts,
             )
         };
 
@@ -144,14 +144,6 @@ impl NvmfTarget {
         // Apply options
         if opts.allow_any_host {
             subsys.set_allow_any_host(true);
-        }
-
-        if let Some(ref sn) = opts.serial_number {
-            subsys.set_serial_number(sn)?;
-        }
-
-        if let Some(ref mn) = opts.model_number {
-            subsys.set_model_number(mn)?;
         }
 
         Ok(subsys)

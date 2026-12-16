@@ -3,8 +3,8 @@
   hosts: test_vm
   gather_facts: false
   vars:
-    spdk_deb_local: "{{ playbook_dir }}/../../build/spdk_26.01_amd64.deb"
-    spdk_deb_remote: "/tmp/spdk_26.01_amd64.deb"
+    spdk_deb_local: "{{ playbook_dir }}/../../build/spdk_26.09_amd64.deb"
+    spdk_deb_remote: "/tmp/spdk_26.09_amd64.deb"
 
   pre_tasks:
     - name: Wait for SSH to become ready

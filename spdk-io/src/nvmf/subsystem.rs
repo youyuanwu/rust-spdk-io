@@ -41,28 +41,6 @@ impl NvmfSubsystem {
         }
     }
 
-    /// Set the serial number.
-    pub fn set_serial_number(&self, sn: &str) -> Result<()> {
-        let sn_cstr = CString::new(sn)?;
-        let rc = unsafe { spdk_nvmf_subsystem_set_sn(self.ptr.as_ptr(), sn_cstr.as_ptr()) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(Error::InvalidArgument("Failed to set serial number".into()))
-        }
-    }
-
-    /// Set the model number.
-    pub fn set_model_number(&self, mn: &str) -> Result<()> {
-        let mn_cstr = CString::new(mn)?;
-        let rc = unsafe { spdk_nvmf_subsystem_set_mn(self.ptr.as_ptr(), mn_cstr.as_ptr()) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(Error::InvalidArgument("Failed to set model number".into()))
-        }
-    }
-
     /// Allow any host to connect.
     pub fn set_allow_any_host(&self, allow: bool) {
         unsafe {
