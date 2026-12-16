@@ -6,7 +6,7 @@ add_subdirectory(tests)
 
 include(FetchContent)
 
-option(SPDK_WITH_OCF "Build the SPDK OCF caching bdev module" OFF)
+option(SPDK_WITH_OCF "Build the SPDK OCF caching bdev module" ON)
 set(SPDK_SUBMODULES libvfio-user dpdk isa-l isa-l-crypto)
 if(SPDK_WITH_OCF)
   list(APPEND SPDK_SUBMODULES ocf)

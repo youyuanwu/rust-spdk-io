@@ -50,11 +50,12 @@ export PKG_CONFIG_PATH=/opt/spdk/lib/pkgconfig:$PKG_CONFIG_PATH
 
 ## Building
 
-The CMake SDK build omits the OCF caching bdev by default. To include it,
-configure a separate build directory with `cmake -S . -B build-ocf -DSPDK_WITH_OCF=ON`,
-then build the `configure_spdk` and `spdk_deb` targets there. This makes
-the module available; applications must link it and create an OCF bdev to
-actually enable caching.
+The CMake SDK includes the OCF caching bdev by default. Applications must
+still link the module and create an OCF bdev to use caching. For an SDK
+without OCF, configure with `cmake -S . -B build-no-ocf -DSPDK_WITH_OCF=OFF`
+and build the `configure_spdk` and `spdk_deb` targets in that directory.
+Existing build directories retain their cached setting; use `-DSPDK_WITH_OCF=ON`
+to enable it there.
 
 SPDK v26.09 takes NVMe-oF subsystem serial and model numbers at creation.
 Pass them in `NvmfSubsystemOpts` to `create_subsystem`; the post-creation
