@@ -1,5 +1,6 @@
 target
 build
+build-ocf/
 .terraform
 .terraform.lock.hcl
 **/terraform.tfstate

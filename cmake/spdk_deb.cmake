@@ -18,6 +18,20 @@ configure_file(
     @ONLY
 )
 
+if(SPDK_WITH_OCF)
+    # SPDK 26.01 lists spdk_ocfenv in spdk_bdev_modules.pc, but its install target is empty.
+    execute_process(
+        COMMAND ${spdk_SOURCE_DIR}/scripts/pc.sh /opt/spdk /opt/spdk/lib ocfenv
+                ${SPDK_VERSION} "spdk_env_dpdk spdk_log spdk_util" ""
+        OUTPUT_FILE ${CMAKE_CURRENT_BINARY_DIR}/spdk_ocfenv.pc
+        COMMAND_ERROR_IS_FATAL ANY
+    )
+    set(OCF_INSTALL_COMMANDS
+        COMMAND ${CMAKE_COMMAND} -E copy ${spdk_SOURCE_DIR}/build/lib/libspdk_ocfenv.a ${SPDK_PKG_DIR}/opt/spdk/lib/
+        COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_BINARY_DIR}/spdk_ocfenv.pc ${SPDK_PKG_DIR}/opt/spdk/lib/pkgconfig/
+    )
+endif()
+
 add_custom_target(spdk_deb
     # Clean previous package directory
     COMMAND ${CMAKE_COMMAND} -E remove_directory ${SPDK_PKG_DIR}
@@ -27,6 +41,7 @@ add_custom_target(spdk_deb
     # Install SPDK to staging directory (skip Python which doesn't respect DESTDIR)
     COMMAND ${CMAKE_COMMAND} -E env DESTDIR=${SPDK_PKG_DIR} $(MAKE) -C ${spdk_SOURCE_DIR}/lib install
     COMMAND ${CMAKE_COMMAND} -E env DESTDIR=${SPDK_PKG_DIR} $(MAKE) -C ${spdk_SOURCE_DIR}/module install
+    ${OCF_INSTALL_COMMANDS}
     COMMAND ${CMAKE_COMMAND} -E env DESTDIR=${SPDK_PKG_DIR} $(MAKE) -C ${spdk_SOURCE_DIR}/shared_lib install
     COMMAND ${CMAKE_COMMAND} -E env DESTDIR=${SPDK_PKG_DIR} $(MAKE) -C ${spdk_SOURCE_DIR}/include install
     COMMAND ${CMAKE_COMMAND} -E env DESTDIR=${SPDK_PKG_DIR} $(MAKE) -C ${spdk_SOURCE_DIR}/app install

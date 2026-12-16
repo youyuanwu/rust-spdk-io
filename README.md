@@ -50,6 +50,12 @@ export PKG_CONFIG_PATH=/opt/spdk/lib/pkgconfig:$PKG_CONFIG_PATH
 
 ## Building
 
+The CMake SDK build omits the OCF caching bdev by default. To include it,
+configure a separate build directory with `cmake -S . -B build-ocf -DSPDK_WITH_OCF=ON`,
+then build the `configure_spdk` and `spdk_deb` targets there. This makes
+the module available; applications must link it and create an OCF bdev to
+actually enable caching.
+
 ```bash
 cargo build
 ```
