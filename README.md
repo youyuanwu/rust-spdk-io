@@ -9,7 +9,7 @@ High-level async Rust bindings for [SPDK](https://spdk.io/) (Storage Performance
 - **Async/await I/O** - No manual callback management
 - **Runtime-agnostic** - Works with Tokio, smol, async-executor, or any local executor
 - **Block device API** - `Bdev`, `BdevDesc` for bdev read/write and explicit whole-device flush
-- **Blobstore API** - format/load on the current SPDK thread, explicit unload, blob lifecycle and metadata, and I/O using owned DMA buffers
+- **Blobstore API** - format/load on the current SPDK thread, explicit unload, blob lifecycle and metadata, and [concurrent I/O using owned DMA buffers](docs/design/memory.md#owned-blobstore-transfers)
 - **Direct NVMe API** - `NvmeController`, `NvmeQpair` for low-level NVMe access
 - **Multi-core I/O** - `SpdkEvent` for dispatching work across reactor cores
 - **Safe wrappers** - RAII resource management, Rust safety over raw FFI
@@ -67,6 +67,31 @@ Pass them in `NvmfSubsystemOpts` to `create_subsystem`; the post-creation
 ```bash
 cargo build
 ```
+
+## Blobstore I/O
+
+Use byte offsets with `read_at` and `write_at`. Each future waits for a
+channel slot and conflicting ranges, then returns the original buffer
+alongside the result. For example, with an open blob and two allocated units:
+
+```rust
+use spdk_io::{Blob, BufResult, DmaBuf, Result};
+
+async fn read_pair(blob: &Blob<'_>, unit: usize) -> Result<(DmaBuf, DmaBuf)> {
+    let first = DmaBuf::alloc_zeroed(unit, unit)?;
+    let second = DmaBuf::alloc_zeroed(unit, unit)?;
+    let (BufResult(a, first), BufResult(b, second)) = futures::join!(
+        blob.read_at(first, 0),
+        blob.read_at(second, unit as u64),
+    );
+    a?;
+    b?;
+    Ok((first, second))
+}
+```
+
+For immediate admission or rejection, use `try_submit_read` or
+`try_submit_write`. Neither API requires a new runtime.
 
 ## Testing
 

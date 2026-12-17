@@ -89,16 +89,43 @@ before stopping it. This consumes the handle and reports teardown errors;
 callbacks to finish; drop is not a shutdown barrier.
 The store owns its blob I/O channel; a borrowed `Blob` cannot be used after
 close/unload or paired with another store's channel.
-`Blob::read` and `Blob::write` **submit immediately**, in I/O units, and return
-a completion receiver. On success it returns the original `DmaBuf`. Dropping
-the receiver discards the result, not the native request: the callback owns
-the buffer through completion. Callback-based metadata methods await prior
-work without polling the reactor themselves. Open and close callbacks update
-the handle cache even if their waiter was dropped. Synchronous getters, xattr
-access and immediate data submissions report `OperationPending` while a request
-is outstanding; await its receiver or `wait_idle()` before using them again.
-An abandoned write is not a durability acknowledgement. `sync_metadata().await` persists blob metadata;
-`BdevDesc::flush().await` waits for a separate, explicit device flush. The native
+
+### Owned Blobstore transfers
+
+`Blob::read_at(buf, offset)` and `write_at(buf, offset)` transfer the whole
+`DmaBuf`. Both the byte offset and buffer length must be multiples of
+`store.io_unit_size()`. The future starts on first poll. Awaiting it returns
+`BufResult(result, buf)` even on invalid input or a device error. Reuse the
+allocation, but do not consume read data unless `result` is `Ok(())`.
+
+Both methods borrow `&self`, so multiple futures can share a blob on its
+owner reactor. Reads may overlap. A write conflicts with any overlapping
+transfer on that blob. A future waiting for capacity, pending metadata or
+a range conflict keeps its own buffer. Completion wakes eligible waiters
+without draining the channel. Conflicting requests respect first-poll order;
+independent ranges can proceed. Dropping a queued future removes it without
+submitting I/O. After submission the callback owns the buffer until completion,
+even if the caller drops the future.
+
+For explicit scheduling, `try_submit_read(buf, offset)` and
+`try_submit_write(buf, offset)` use the same byte ranges but submit immediately.
+On rejection, `Err((error, buf))` returns the buffer without submitting I/O.
+`OperationPending` means a conflict, pending metadata or a full channel.
+On acceptance, await the returned `BlobIo` for the same `BufResult` as above.
+The older `read(offset, units, buf)` and `write(offset, units, buf)` take
+I/O units, can transfer a buffer prefix, and return the buffer only on success.
+
+To switch between blobs with I/O in flight, open them first, then use
+`store.cached_blob(id)?` to borrow an already-open handle. A cache miss
+returns `None`. Async metadata operations, including `open_blob(id).await`,
+drain prior submissions. Open and close callbacks update the handle cache
+even if their waiter was dropped. Immediate metadata getters and xattr access
+report `OperationPending` while busy. Completions can arrive out of order;
+`wait_idle()` drains callbacks but does not report individual I/O errors.
+
+An abandoned write is not a durability acknowledgement. `sync_metadata().await`
+persists blob metadata. Await all relevant write results **before** issuing
+`BdevDesc::flush().await`: the descriptor does not drain Blobstore I/O. The native
 request holds its channel and a reference to the open descriptor, so abandoning
 the future neither frees those resources early nor acknowledges durability.
 
