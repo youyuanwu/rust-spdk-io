@@ -56,6 +56,34 @@ impl std::task::Wake for Notified {
     }
 }
 
+async fn sliced_transfers(blob: &Blob<'_>, unit: usize) -> Result<()> {
+    let mut buf = DmaBuf::alloc_zeroed(3 * unit, unit)?;
+    let original = buf.as_ptr();
+    buf.as_mut_slice().fill(0x11);
+    buf.as_mut_slice()[unit..2 * unit].fill(0x22);
+    let Err((Error::InvalidArgument(_), slice)) = blob.try_submit_read(buf.slice(..unit - 1), 0)
+    else {
+        panic!("unaligned slice length accepted")
+    };
+    let buf = slice.into_inner();
+    let write = blob
+        .try_submit_write(buf.slice(unit..2 * unit), unit as u64)
+        .unwrap();
+    let BufResult(result, slice) = write.await;
+    result?;
+    let mut buf = slice.into_inner();
+    buf.as_mut_slice().fill(0x33);
+    let BufResult(result, slice) = blob.read_at(buf.slice(unit..), unit as u64).await;
+    result?;
+    let buf = slice.into_inner();
+    assert_eq!(buf.as_ptr(), original);
+    assert!(buf.as_slice()[..unit].iter().all(|&b| b == 0x33));
+    assert!(buf.as_slice()[unit..2 * unit].iter().all(|&b| b == 0x22));
+    // The adjacent unit written before unload must not have been overwritten.
+    assert!(buf.as_slice()[2 * unit..].iter().all(|&b| b == 0x5c));
+    Ok(())
+}
+
 async fn owned_transfers(blob: &Blob<'_>, unit: usize) -> Result<()> {
     let page = || DmaBuf::alloc_zeroed(unit, unit);
     let offset = (4 * unit) as u64;
@@ -217,6 +245,8 @@ async fn exercise() -> Result<()> {
     let id = store.create_blob().await?;
     store.set_super(id).await?;
     let unit = store.io_unit_size() as usize;
+    let page = || DmaBuf::alloc_zeroed(unit, unit);
+    let offset = unit as u64;
     let other = store.create_blob().await?;
     assert!(store.cached_blob(other)?.is_none());
     let mut second = store.open_blob(other).await?;
@@ -227,7 +257,7 @@ async fn exercise() -> Result<()> {
     blob.sync_metadata().await?;
     let mut buf = DmaBuf::alloc_zeroed(2 * unit, unit)?;
     buf.as_mut_slice().fill(0xa7);
-    let mut completion = blob.write(0, 2, buf)?;
+    let mut completion = blob.try_submit_write(buf, 0).unwrap();
     assert!(
         Pin::new(&mut completion)
             .poll(&mut Context::from_waker(Waker::noop()))
@@ -235,21 +265,21 @@ async fn exercise() -> Result<()> {
     );
     drop(completion);
     assert!(matches!(
-        blob.read(1, 1, DmaBuf::alloc_zeroed(unit, unit)?),
-        Err(Error::OperationPending)
+        blob.try_submit_read(page()?, offset),
+        Err((Error::OperationPending, _))
     ));
     assert!(matches!(
-        blob.write(1, 1, DmaBuf::alloc_zeroed(unit, unit)?),
-        Err(Error::OperationPending)
+        blob.try_submit_write(page()?, offset),
+        Err((Error::OperationPending, _))
     ));
-    let mut next = DmaBuf::alloc_zeroed(unit, unit)?;
+    let mut next = page()?;
     next.as_mut_slice().fill(0x5c);
-    drop(blob.write(2, 1, next)?);
+    drop(blob.try_submit_write(next, 2 * offset).unwrap());
     assert!(matches!(blob.num_clusters(), Err(Error::OperationPending)));
     let mut second = store.cached_blob(other)?.expect("cached second blob");
-    let mut buf = DmaBuf::alloc_zeroed(unit, unit)?;
+    let mut buf = page()?;
     buf.as_mut_slice().fill(0x42);
-    drop(second.write(0, 1, buf)?);
+    drop(second.try_submit_write(buf, 0).unwrap());
     assert!(matches!(
         second.set_xattr(c"busy", b"x"),
         Err(Error::OperationPending)
@@ -265,11 +295,8 @@ async fn exercise() -> Result<()> {
 
     let mut store = Blobstore::load(DEVICE, TAG, &|| {}).await?;
     assert_eq!(store.super_blob().await?, id);
-    let buf = store
-        .open_blob(other)
-        .await?
-        .read(0, 1, DmaBuf::alloc_zeroed(unit, unit)?)?
-        .await?;
+    let BufResult(result, buf) = store.open_blob(other).await?.read_at(page()?, 0).await;
+    result?;
     assert!(buf.as_slice().iter().all(|&b| b == 0x42));
     let mut open = Box::pin(store.open_blob(id));
     assert!(
@@ -283,55 +310,61 @@ async fn exercise() -> Result<()> {
         Err(Error::OperationPending)
     ));
     let mut blob = store.open_blob(id).await?;
-    let short = DmaBuf::alloc_zeroed(unit - 1, unit)?;
     assert!(matches!(
-        blob.read(0, 1, short),
-        Err(Error::InvalidArgument(_))
+        blob.try_submit_read(buf.slice(..0), 0),
+        Err((Error::InvalidArgument(_), _))
     ));
     assert!(matches!(
-        blob.read(u64::MAX, 1, DmaBuf::alloc_zeroed(unit, unit)?),
-        Err(Error::InvalidArgument(_))
+        blob.try_submit_read(page()?, u64::MAX - offset + 1),
+        Err((Error::InvalidArgument(_), _))
     ));
-    let first = blob.read(0, 2, DmaBuf::alloc_zeroed(2 * unit, unit)?)?;
-    let duplicate = blob.read(0, 2, DmaBuf::alloc_zeroed(2 * unit, unit)?)?;
-    let last = blob.read(2, 1, DmaBuf::alloc_zeroed(unit, unit)?)?;
+    let pair = || DmaBuf::alloc_zeroed(2 * unit, unit);
+    let first = blob.try_submit_read(pair()?, 0).unwrap();
+    let duplicate = blob.try_submit_read(pair()?, 0).unwrap();
+    let last = blob.try_submit_read(page()?, 2 * offset).unwrap();
     assert!(matches!(
-        blob.write(1, 1, DmaBuf::alloc_zeroed(unit, unit)?),
-        Err(Error::OperationPending)
+        blob.try_submit_write(page()?, offset),
+        Err((Error::OperationPending, _))
     ));
-    assert!(last.await?.as_slice().iter().all(|&b| b == 0x5c));
+    let BufResult(result, buf) = last.await;
+    result?;
+    assert!(buf.as_slice().iter().all(|&b| b == 0x5c));
     for read in [first, duplicate] {
-        assert!(read.await?.as_slice().iter().all(|&b| b == 0xa7));
+        let BufResult(result, buf) = read.await;
+        result?;
+        assert!(buf.as_slice().iter().all(|&b| b == 0xa7));
     }
-    drop(blob.read(0, 1, buf)?);
-    drop(blob.read(1, 1, DmaBuf::alloc_zeroed(unit, unit)?)?);
+    drop(blob.try_submit_read(buf, 0).unwrap());
+    drop(blob.try_submit_read(page()?, offset).unwrap());
     assert!(blob.wait_idle().now_or_never().is_none());
     blob.wait_idle().await?;
     let mut opts = spdk_io_sys::spdk_bs_opts::default();
     unsafe { spdk_io_sys::spdk_bs_opts_init(&mut opts, size_of::<spdk_io_sys::spdk_bs_opts>()) };
     let mut reads = Vec::new();
     for _ in 0..opts.max_channel_ops {
-        reads.push(blob.read(0, 1, DmaBuf::alloc_zeroed(unit, unit)?)?);
+        reads.push(blob.try_submit_read(page()?, 0).unwrap());
     }
     assert!(matches!(
-        blob.read(0, 1, DmaBuf::alloc_zeroed(unit, unit)?),
-        Err(Error::OperationPending)
+        blob.try_submit_read(page()?, 0),
+        Err((Error::OperationPending, _))
     ));
-    let mut queued = Box::pin(blob.read_at(DmaBuf::alloc_zeroed(unit, unit)?, 0));
+    let mut queued = Box::pin(blob.read_at(page()?, 0));
     assert!(queued.as_mut().now_or_never().is_none());
     let BufResult(result, buf) = queued.await;
     result?;
     assert!(buf.as_slice().iter().all(|&b| b == 0xa7));
-    let pending = blob.read(0, 1, buf)?;
-    let concurrent = blob.read(1, 1, DmaBuf::alloc_zeroed(unit, unit)?)?;
+    let pending = blob.try_submit_read(buf, 0).unwrap();
+    let concurrent = blob.try_submit_read(page()?, offset).unwrap();
     let mut resize = Box::pin(blob.resize(2));
     assert!(resize.as_mut().now_or_never().is_none());
     resize.await?;
     for read in reads.into_iter().chain([pending, concurrent]) {
-        let buf = read.now_or_never().expect("resize drained all transfers")?;
+        let BufResult(result, buf) = read.now_or_never().expect("resize drained all transfers");
+        result?;
         assert!(buf.as_slice().iter().all(|&b| b == 0xa7));
     }
     owned_transfers(&blob, unit).await?;
+    sliced_transfers(&blob, unit).await?;
     blob.set_xattr(c"cancelled-close", b"saved")?;
     let mut close = Box::pin(store.close_blob(id));
     assert!(

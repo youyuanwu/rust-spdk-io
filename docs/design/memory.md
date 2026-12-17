@@ -92,11 +92,22 @@ close/unload or paired with another store's channel.
 
 ### Owned Blobstore transfers
 
-`Blob::read_at(buf, offset)` and `write_at(buf, offset)` transfer the whole
-`DmaBuf`. Both the byte offset and buffer length must be multiples of
+`Blob::read_at(buf, offset)` and `write_at(buf, offset)` transfer a whole
+`DmaBuf` or an owned `DmaSlice`. Both the byte offset and transfer length must be multiples of
 `store.io_unit_size()`. The future starts on first poll. Awaiting it returns
 `BufResult(result, buf)` even on invalid input or a device error. Reuse the
 allocation, but do not consume read data unless `result` is `Ok(())`.
+
+For partial transfers, `buf.slice(range)` moves the allocation into an owned
+byte range. `slice.into_inner()` recovers the full allocation without copying,
+including on rejection or I/O failure. Like slice indexing, invalid bounds
+panic. For example, to read one unit into the start of a larger buffer:
+
+```rust
+let BufResult(result, slice) = blob.read_at(buf.slice(..unit), offset).await;
+let buf = slice.into_inner();
+result?;
+```
 
 Both methods borrow `&self`, so multiple futures can share a blob on its
 owner reactor. Reads may overlap. A write conflicts with any overlapping
@@ -112,8 +123,6 @@ For explicit scheduling, `try_submit_read(buf, offset)` and
 On rejection, `Err((error, buf))` returns the buffer without submitting I/O.
 `OperationPending` means a conflict, pending metadata or a full channel.
 On acceptance, await the returned `BlobIo` for the same `BufResult` as above.
-The older `read(offset, units, buf)` and `write(offset, units, buf)` take
-I/O units, can transfer a buffer prefix, and return the buffer only on success.
 
 To switch between blobs with I/O in flight, open them first, then use
 `store.cached_blob(id)?` to borrow an already-open handle. A cache miss

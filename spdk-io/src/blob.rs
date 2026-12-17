@@ -14,7 +14,9 @@ use std::{
 use futures_channel::oneshot;
 use spdk_io_sys::*;
 
-use crate::{CompletionReceiver, CompletionSender, DmaBuf, Error, Result, SpdkThread, completion};
+use crate::{
+    CompletionReceiver, CompletionSender, DmaBuf, DmaBuffer, Error, Result, SpdkThread, completion,
+};
 
 /// An operation result and the original buffer, including on error.
 #[must_use]
@@ -23,10 +25,10 @@ pub struct BufResult<T, B>(pub Result<T>, pub B);
 
 /// A submitted transfer. Dropping this receiver does not cancel native I/O.
 #[derive(Debug)]
-pub struct BlobIo(oneshot::Receiver<BufResult<(), DmaBuf>>);
+pub struct BlobIo<B = DmaBuf>(oneshot::Receiver<BufResult<(), B>>);
 
-impl Future for BlobIo {
-    type Output = BufResult<(), DmaBuf>;
+impl<B> Future for BlobIo<B> {
+    type Output = BufResult<(), B>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // Only the native callback owns the sender, and it always returns the buffer.
@@ -559,41 +561,41 @@ impl Blob<'_> {
         }
     }
 
-    /// Read the entire buffer at a byte offset. Both offset and length must
+    /// Read the buffer or owned [`DmaBuf::slice`] at a byte offset. Offset and length must
     /// be multiples of the I/O unit. Wait asynchronously for admission and
     /// return the original allocation even on error. Only use the data on success.
-    pub async fn read_at(&self, buf: DmaBuf, offset: u64) -> BufResult<(), DmaBuf> {
+    pub async fn read_at<B: DmaBuffer>(&self, buf: B, offset: u64) -> BufResult<(), B> {
         self.transfer_at(false, buf, offset).await
     }
 
-    /// Write the entire buffer at a byte offset, waiting as in [`Self::read_at`].
+    /// Write the buffer or owned slice at a byte offset, waiting as in [`Self::read_at`].
     /// Successful completion does not flush the device.
-    pub async fn write_at(&self, buf: DmaBuf, offset: u64) -> BufResult<(), DmaBuf> {
+    pub async fn write_at<B: DmaBuffer>(&self, buf: B, offset: u64) -> BufResult<(), B> {
         self.transfer_at(true, buf, offset).await
     }
 
     /// Submit a byte-offset read immediately. Rejection returns `(error, buffer)`
     /// without submitting I/O. On acceptance await the returned [`BlobIo`].
-    pub fn try_submit_read(
+    pub fn try_submit_read<B: DmaBuffer>(
         &self,
-        buf: DmaBuf,
+        buf: B,
         offset: u64,
-    ) -> std::result::Result<BlobIo, (Error, DmaBuf)> {
+    ) -> std::result::Result<BlobIo<B>, (Error, B)> {
         self.try_submit(false, buf, offset)
     }
 
     /// Immediate write counterpart of [`Self::try_submit_read`].
-    pub fn try_submit_write(
+    pub fn try_submit_write<B: DmaBuffer>(
         &self,
-        buf: DmaBuf,
+        buf: B,
         offset: u64,
-    ) -> std::result::Result<BlobIo, (Error, DmaBuf)> {
+    ) -> std::result::Result<BlobIo<B>, (Error, B)> {
         self.try_submit(true, buf, offset)
     }
 
-    fn byte_range(&self, write: bool, buf: &DmaBuf, offset: u64) -> Result<Transfer> {
+    fn byte_range(&self, write: bool, buf: &impl DmaBuffer, offset: u64) -> Result<Transfer> {
         let unit = self.store.unit;
-        let len = buf.len() as u64;
+        let len = buf.dma_len() as u64;
         if unit == 0 || !offset.is_multiple_of(unit) || !len.is_multiple_of(unit) {
             return Err(Error::InvalidArgument(
                 "unaligned blob offset or length".into(),
@@ -636,12 +638,12 @@ impl Blob<'_> {
         Ok(())
     }
 
-    fn try_submit(
+    fn try_submit<B: DmaBuffer>(
         &self,
         write: bool,
-        buf: DmaBuf,
+        buf: B,
         offset: u64,
-    ) -> std::result::Result<BlobIo, (Error, DmaBuf)> {
+    ) -> std::result::Result<BlobIo<B>, (Error, B)> {
         let transfer = match self.byte_range(write, &buf, offset) {
             Ok(t) => t,
             Err(e) => return Err((e, buf)),
@@ -649,10 +651,15 @@ impl Blob<'_> {
         if let Err(e) = self.check_transfer(transfer, None) {
             return Err((e, buf));
         }
-        Ok(self.submit_owned(transfer, buf))
+        Ok(self.submit(transfer, buf))
     }
 
-    async fn transfer_at(&self, write: bool, buf: DmaBuf, offset: u64) -> BufResult<(), DmaBuf> {
+    async fn transfer_at<B: DmaBuffer>(
+        &self,
+        write: bool,
+        buf: B,
+        offset: u64,
+    ) -> BufResult<(), B> {
         let transfer = match self.byte_range(write, &buf, offset) {
             Ok(t) => t,
             Err(e) => return BufResult(Err(e), buf),
@@ -679,79 +686,16 @@ impl Blob<'_> {
         if let Err(e) = admission {
             return BufResult(Err(e), buf);
         }
-        let io = self.submit_owned(transfer, buf);
+        let io = self.submit(transfer, buf);
         drop(queued);
         io.await
     }
 
-    fn submit_owned(&self, transfer: Transfer, buf: DmaBuf) -> BlobIo {
+    fn submit<B: DmaBuffer>(&self, transfer: Transfer, mut buf: B) -> BlobIo<B> {
         let (tx, rx) = oneshot::channel();
-        self.submit(transfer, buf, move |r, buf| {
-            // A dropped future abandons the result, not the submitted DMA.
-            let _ = tx.send(BufResult(r, buf));
-        });
-        BlobIo(rx)
-    }
-
-    /// Submit a read measured in Blobstore I/O units. The completion owns and
-    /// returns the buffer; dropping the waiter does not cancel native I/O.
-    /// Concurrent reads may overlap. Returns [`Error::OperationPending`] for an
-    /// overlapping write, pending metadata, or a full channel submission budget.
-    pub fn read(
-        &mut self,
-        offset: u64,
-        units: u64,
-        buf: DmaBuf,
-    ) -> Result<CompletionReceiver<DmaBuf>> {
-        self.transfer(false, offset, units, buf)
-    }
-    /// Like `read`, but writes from the supplied DMA buffer. Any pending
-    /// transfer overlapping this range on this blob prevents submission.
-    pub fn write(
-        &mut self,
-        offset: u64,
-        units: u64,
-        buf: DmaBuf,
-    ) -> Result<CompletionReceiver<DmaBuf>> {
-        self.transfer(true, offset, units, buf)
-    }
-    fn transfer(
-        &mut self,
-        write: bool,
-        offset: u64,
-        units: u64,
-        buf: DmaBuf,
-    ) -> Result<CompletionReceiver<DmaBuf>> {
-        let unit = self.store.unit;
-        if unit == 0
-            || units.checked_mul(unit).is_none_or(|n| n > buf.len() as u64)
-            || offset.checked_add(units).is_none()
-        {
-            return Err(Error::InvalidArgument(
-                "transfer exceeds buffer or blob capacity".into(),
-            ));
-        }
-        let transfer = Transfer {
-            blob: self.ptr,
-            start: offset,
-            end: offset + units,
-            write,
-        };
-        self.check_transfer(transfer, None)?;
-        let (tx, rx) = completion();
-        self.submit(transfer, buf, move |r, buf| tx.complete(r.map(|()| buf)));
-        Ok(rx)
-    }
-
-    fn submit(
-        &self,
-        transfer: Transfer,
-        mut buf: DmaBuf,
-        complete: impl FnOnce(Result<()>, DmaBuf) + 'static,
-    ) {
         let mount = self.store.mount.clone();
         mount.transfers.borrow_mut().push(transfer);
-        let data = buf.as_mut_ptr().cast();
+        let data = buf.dma_ptr().cast();
         let done = move |r: Result<()>| {
             {
                 let mut pending = mount.transfers.borrow_mut();
@@ -763,7 +707,8 @@ impl Blob<'_> {
                 pending.swap_remove(index);
             }
             mount.completed();
-            complete(r, buf);
+            // A dropped future abandons the result, not the submitted DMA.
+            let _ = tx.send(BufResult(r, buf));
         };
         let op = if transfer.write {
             spdk_blob_io_write
@@ -784,5 +729,6 @@ impl Blob<'_> {
             },
             done,
         );
+        BlobIo(rx)
     }
 }

@@ -91,7 +91,9 @@ async fn read_pair(blob: &Blob<'_>, unit: usize) -> Result<(DmaBuf, DmaBuf)> {
 ```
 
 For immediate admission or rejection, use `try_submit_read` or
-`try_submit_write`. Neither API requires a new runtime.
+`try_submit_write`. All four methods accept an entire `DmaBuf` or an owned
+`buf.slice(..len)`. Recover the full buffer with `slice.into_inner()` after
+completion. Neither API requires a new runtime.
 
 ## Testing
 

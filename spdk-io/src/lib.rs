@@ -54,7 +54,7 @@ pub use bdev::{Bdev, BdevDesc};
 pub use blob::{Blob, BlobIo, Blobstore, BufResult};
 pub use channel::IoChannel;
 pub use complete::{CompletionReceiver, CompletionSender, block_on, completion, io_completion};
-pub use dma::DmaBuf;
+pub use dma::{DmaBuf, DmaBuffer, DmaSlice};
 pub use env::{LogLevel, SpdkEnv, SpdkEnvBuilder};
 pub use error::{Error, Result};
 pub use event::{CoreIterator, Cores, SpdkEvent};
