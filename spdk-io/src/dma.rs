@@ -18,7 +18,10 @@
 //! // ...
 //! ```
 
-use std::ptr::NonNull;
+use std::{
+    ops::{Bound, Range, RangeBounds},
+    ptr::NonNull,
+};
 
 use spdk_io_sys::{spdk_dma_free, spdk_dma_malloc, spdk_dma_zmalloc};
 
@@ -45,6 +48,52 @@ pub struct DmaBuf {
     len: usize,
 }
 
+/// An owned byte range of a DMA allocation, created by [`DmaBuf::slice`].
+#[derive(Debug)]
+pub struct DmaSlice {
+    buf: DmaBuf,
+    range: Range<usize>,
+}
+
+impl DmaSlice {
+    /// Recover the entire allocation without copying.
+    pub fn into_inner(self) -> DmaBuf {
+        self.buf
+    }
+}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// An owned [`DmaBuf`] or [`DmaSlice`] whose address stays valid across moves.
+pub trait DmaBuffer: sealed::Sealed + 'static {
+    fn dma_len(&self) -> usize;
+    fn dma_ptr(&mut self) -> *mut u8;
+}
+
+impl sealed::Sealed for DmaBuf {}
+impl DmaBuffer for DmaBuf {
+    fn dma_len(&self) -> usize {
+        self.len()
+    }
+
+    fn dma_ptr(&mut self) -> *mut u8 {
+        self.as_mut_ptr()
+    }
+}
+
+impl sealed::Sealed for DmaSlice {}
+impl DmaBuffer for DmaSlice {
+    fn dma_len(&self) -> usize {
+        self.range.len()
+    }
+
+    fn dma_ptr(&mut self) -> *mut u8 {
+        self.buf.as_mut_ptr().wrapping_add(self.range.start)
+    }
+}
+
 // DmaBuf is Send - can be moved between threads
 // The underlying memory is just bytes, no thread-local state
 unsafe impl Send for DmaBuf {}
@@ -53,6 +102,30 @@ unsafe impl Send for DmaBuf {}
 // (which is fine since we provide &mut self for modifications)
 
 impl DmaBuf {
+    /// Restrict an owned transfer to a byte range without copying or reallocating.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the range is reversed or outside the buffer.
+    #[track_caller]
+    pub fn slice(self, range: impl RangeBounds<usize>) -> DmaSlice {
+        let start = match range.start_bound() {
+            Bound::Included(&n) => n,
+            Bound::Excluded(&n) => n.checked_add(1).expect("DMA slice start overflow"),
+            Bound::Unbounded => 0,
+        };
+        let end = match range.end_bound() {
+            Bound::Included(&n) => n.checked_add(1).expect("DMA slice end overflow"),
+            Bound::Excluded(&n) => n,
+            Bound::Unbounded => self.len,
+        };
+        assert!(start <= end && end <= self.len, "invalid DMA slice range");
+        DmaSlice {
+            buf: self,
+            range: start..end,
+        }
+    }
+
     /// Allocate a DMA-capable buffer.
     ///
     /// # Arguments

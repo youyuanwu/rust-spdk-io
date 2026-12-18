@@ -4,15 +4,39 @@ use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
     ffi::{CStr, CString, c_void},
-    future::poll_fn,
+    future::{Future, poll_fn},
+    pin::Pin,
     ptr::{self, NonNull},
     rc::Rc,
-    task::{Poll, Waker},
+    task::{Context, Poll, Waker},
 };
 
+use futures_channel::oneshot;
 use spdk_io_sys::*;
 
-use crate::{CompletionReceiver, CompletionSender, DmaBuf, Error, Result, SpdkThread, completion};
+use crate::{
+    CompletionReceiver, CompletionSender, DmaBuf, DmaBuffer, Error, Result, SpdkThread, completion,
+};
+
+/// An operation result and the original buffer, including on error.
+#[must_use]
+#[derive(Debug)]
+pub struct BufResult<T, B>(pub Result<T>, pub B);
+
+/// A submitted transfer. Dropping this receiver does not cancel native I/O.
+#[derive(Debug)]
+pub struct BlobIo<B = DmaBuf>(oneshot::Receiver<BufResult<(), B>>);
+
+impl<B> Future for BlobIo<B> {
+    type Output = BufResult<(), B>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // Only the native callback owns the sender, and it always returns the buffer.
+        Pin::new(&mut self.0)
+            .poll(cx)
+            .map(|result| result.expect("Blobstore callback dropped without returning its buffer"))
+    }
+}
 
 fn result<T>(value: T, rc: i32) -> Result<T> {
     if rc == 0 {
@@ -62,19 +86,101 @@ fn check_owner(id: u64) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Transfer {
+    blob: NonNull<spdk_blob>,
+    start: u64,
+    end: u64,
+    write: bool,
+}
+
+impl Transfer {
+    fn conflicts(self, other: Self) -> bool {
+        self.blob == other.blob
+            && (self.write || other.write)
+            && self.start < other.end
+            && other.start < self.end
+    }
+}
+
 struct Mounted {
     bs: NonNull<spdk_blob_store>,
     channel: NonNull<spdk_io_channel>,
     owner_id: u64,
     open: RefCell<BTreeMap<u64, NonNull<spdk_blob>>>,
-    pending: Cell<bool>,
-    waiter: Cell<Option<Waker>>,
+    metadata_pending: Cell<bool>,
+    transfers: RefCell<Vec<Transfer>>,
+    max_transfers: usize,
+    waiting: RefCell<Vec<Rc<Waiter>>>,
+    idle_waiter: Cell<Option<Waker>>,
     unloaded: Cell<Option<CompletionSender<()>>>,
 }
 
+struct Waiter {
+    transfer: Transfer,
+    waker: Cell<Option<Waker>>,
+}
+
+struct Queued<'a> {
+    mount: &'a Mounted,
+    waiter: Rc<Waiter>,
+}
+
+impl Drop for Queued<'_> {
+    fn drop(&mut self) {
+        self.mount
+            .waiting
+            .borrow_mut()
+            .retain(|w| !Rc::ptr_eq(w, &self.waiter));
+        self.mount.wake_ready();
+    }
+}
+
+impl Mounted {
+    fn busy(&self) -> bool {
+        self.metadata_pending.get() || !self.transfers.borrow().is_empty()
+    }
+
+    fn can_submit(&self, transfer: Transfer, earlier: &[Rc<Waiter>]) -> bool {
+        let active = self.transfers.borrow();
+        !self.metadata_pending.get()
+            && active.len() < self.max_transfers
+            && !active.iter().any(|p| p.conflicts(transfer))
+            && !earlier.iter().any(|w| w.transfer.conflicts(transfer))
+    }
+
+    fn wake_ready(&self) {
+        // Never invoke executor code with the queue borrowed. A wake is not a
+        // reservation: the next poll rechecks capacity and earlier conflicts.
+        let wakers: Vec<_> = {
+            let waiting = self.waiting.borrow();
+            waiting
+                .iter()
+                .enumerate()
+                .filter(|(i, w)| self.can_submit(w.transfer, &waiting[..*i]))
+                .filter_map(|(_, w)| w.waker.take())
+                .take(self.max_transfers - self.transfers.borrow().len())
+                .collect()
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    fn completed(&self) {
+        self.wake_ready();
+        if !self.busy()
+            && let Some(waker) = self.idle_waiter.take()
+        {
+            waker.wake();
+        }
+    }
+}
+
 /// A mounted store with one owner thread and one private Blobstore I/O channel.
-/// Async metadata methods wait for prior work. Immediate getters, xattr access
-/// and data submissions return [`Error::OperationPending`] if the mount is busy.
+/// Async metadata methods drain prior work. Synchronous metadata access
+/// returns [`Error::OperationPending`] while the mount is busy. Independent
+/// transfers may overlap up to the native channel's operation limit.
 /// Await `unload` on that thread before stopping it. Dropping a mount initiates
 /// cleanup but does not wait for outstanding callbacks.
 pub struct Blobstore {
@@ -98,7 +204,7 @@ impl Blobstore {
     /// The event handler runs on a bdev event and must not unwind.
     ///
     /// ```no_run
-    /// use spdk_io::{Blobstore, DmaBuf, Result};
+    /// use spdk_io::{Blobstore, BufResult, DmaBuf, Result};
     ///
     /// # async fn read_super(name: &str, tag: [u8; 16]) -> Result<DmaBuf> {
     /// // Call on the owner reactor, with exclusive access to the device.
@@ -106,7 +212,8 @@ impl Blobstore {
     /// let unit = store.io_unit_size() as usize;
     /// let id = store.super_blob().await?;
     /// let buf = DmaBuf::alloc_zeroed(unit, unit)?;
-    /// let buf = store.open_blob(id).await?.read(0, 1, buf)?.await?;
+    /// let BufResult(result, buf) = store.open_blob(id).await?.read_at(buf, 0).await;
+    /// result?;
     /// store.unload().await?;
     /// Ok(buf)
     /// # }
@@ -141,6 +248,7 @@ impl Blobstore {
         }
         let mut opts = spdk_bs_opts::default();
         unsafe { spdk_bs_opts_init(&mut opts, size_of::<spdk_bs_opts>()) };
+        let max_transfers = opts.max_channel_ops as usize;
         opts.bstype.bstype = tag.map(|b| b as _);
         let mount = if format { spdk_bs_init } else { spdk_bs_load };
         let (tx, rx) = completion();
@@ -165,8 +273,11 @@ impl Blobstore {
                         channel,
                         owner_id,
                         open: RefCell::default(),
-                        pending: Cell::new(false),
-                        waiter: Cell::default(),
+                        metadata_pending: Cell::new(false),
+                        transfers: RefCell::default(),
+                        max_transfers,
+                        waiting: RefCell::default(),
+                        idle_waiter: Cell::default(),
                         unloaded: Cell::default(),
                     }),
                     unit: unsafe { spdk_bs_get_io_unit_size(bs.as_ptr()) },
@@ -177,12 +288,12 @@ impl Blobstore {
         rx.await
     }
 
-    /// Wait for any previously submitted operation, including an abandoned one.
+    /// Wait for all native callbacks, including those with abandoned receivers.
     pub async fn wait_idle(&mut self) -> Result<()> {
         poll_fn(|cx| {
             check_owner(self.mount.owner_id)?;
-            if self.mount.pending.get() {
-                self.mount.waiter.set(Some(cx.waker().clone()));
+            if self.mount.busy() {
+                self.mount.idle_waiter.set(Some(cx.waker().clone()));
                 Poll::Pending
             } else {
                 Poll::Ready(Ok(()))
@@ -193,7 +304,7 @@ impl Blobstore {
 
     fn ready(&self) -> Result<()> {
         check_owner(self.mount.owner_id)?;
-        if self.mount.pending.get() {
+        if self.mount.busy() {
             return Err(Error::OperationPending);
         }
         Ok(())
@@ -208,14 +319,12 @@ impl Blobstore {
     {
         let (tx, rx) = completion();
         let mount = self.mount.clone();
-        mount.pending.set(true);
+        mount.metadata_pending.set(true);
         (
             move |r: Result<T>| {
                 let r = r.and_then(|v| apply(&mount, v));
-                mount.pending.set(false);
-                if let Some(waker) = mount.waiter.take() {
-                    waker.wake();
-                }
+                mount.metadata_pending.set(false);
+                mount.completed();
                 tx.complete(r);
             },
             rx,
@@ -278,6 +387,18 @@ impl Blobstore {
         };
         Ok(Blob { store: self, ptr })
     }
+
+    /// Borrow an already-open blob without draining data transfers. Returns
+    /// `None` on a cache miss; use [`Self::open_blob`] to open it after a drain.
+    pub fn cached_blob(&mut self, id: u64) -> Result<Option<Blob<'_>>> {
+        check_owner(self.mount.owner_id)?;
+        if self.mount.metadata_pending.get() {
+            return Err(Error::OperationPending);
+        }
+        let cached = self.mount.open.borrow().get(&id).copied();
+        Ok(cached.map(|ptr| Blob { store: self, ptr }))
+    }
+
     pub async fn close_blob(&mut self, id: u64) -> Result<()> {
         self.wait_idle().await?;
         let cached = self.mount.open.borrow().get(&id).copied();
@@ -440,50 +561,156 @@ impl Blob<'_> {
         }
     }
 
-    /// Submit a read measured in Blobstore I/O units. The completion owns and
-    /// returns the buffer; dropping the waiter does not cancel native I/O.
-    pub fn read(
-        &mut self,
-        offset: u64,
-        units: u64,
-        buf: DmaBuf,
-    ) -> Result<CompletionReceiver<DmaBuf>> {
-        self.transfer(false, offset, units, buf)
+    /// Read the buffer or owned [`DmaBuf::slice`] at a byte offset. Offset and length must
+    /// be multiples of the I/O unit. Wait asynchronously for admission and
+    /// return the original allocation even on error. Only use the data on success.
+    pub async fn read_at<B: DmaBuffer>(&self, buf: B, offset: u64) -> BufResult<(), B> {
+        self.transfer_at(false, buf, offset).await
     }
-    /// Like `read`, but writes from the supplied DMA buffer.
-    pub fn write(
-        &mut self,
-        offset: u64,
-        units: u64,
-        buf: DmaBuf,
-    ) -> Result<CompletionReceiver<DmaBuf>> {
-        self.transfer(true, offset, units, buf)
+
+    /// Write the buffer or owned slice at a byte offset, waiting as in [`Self::read_at`].
+    /// Successful completion does not flush the device.
+    pub async fn write_at<B: DmaBuffer>(&self, buf: B, offset: u64) -> BufResult<(), B> {
+        self.transfer_at(true, buf, offset).await
     }
-    fn transfer(
-        &mut self,
-        write: bool,
+
+    /// Submit a byte-offset read immediately. Rejection returns `(error, buffer)`
+    /// without submitting I/O. On acceptance await the returned [`BlobIo`].
+    pub fn try_submit_read<B: DmaBuffer>(
+        &self,
+        buf: B,
         offset: u64,
-        units: u64,
-        mut buf: DmaBuf,
-    ) -> Result<CompletionReceiver<DmaBuf>> {
-        let clusters = self.num_clusters()?;
+    ) -> std::result::Result<BlobIo<B>, (Error, B)> {
+        self.try_submit(false, buf, offset)
+    }
+
+    /// Immediate write counterpart of [`Self::try_submit_read`].
+    pub fn try_submit_write<B: DmaBuffer>(
+        &self,
+        buf: B,
+        offset: u64,
+    ) -> std::result::Result<BlobIo<B>, (Error, B)> {
+        self.try_submit(true, buf, offset)
+    }
+
+    fn byte_range(&self, write: bool, buf: &impl DmaBuffer, offset: u64) -> Result<Transfer> {
         let unit = self.store.unit;
-        if units == 0
-            || unit == 0
-            || units.checked_mul(unit).is_none_or(|n| n > buf.len() as u64)
-            || offset
-                .checked_add(units)
-                .and_then(|n| n.checked_mul(unit))
-                .zip(clusters.checked_mul(self.store.cluster))
-                .is_none_or(|(end, capacity)| end > capacity)
-        {
+        let len = buf.dma_len() as u64;
+        if unit == 0 || !offset.is_multiple_of(unit) || !len.is_multiple_of(unit) {
             return Err(Error::InvalidArgument(
-                "transfer exceeds buffer or blob capacity".into(),
+                "unaligned blob offset or length".into(),
             ));
         }
-        let data = buf.as_mut_ptr().cast();
-        let (done, rx) = self.store.request(move |_, ()| Ok(buf));
-        let op = if write {
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| Error::InvalidArgument("blob byte range overflow".into()))?;
+        Ok(Transfer {
+            blob: self.ptr,
+            start: offset / unit,
+            end: end / unit,
+            write,
+        })
+    }
+
+    fn check_transfer(&self, transfer: Transfer, queued: Option<&Queued<'_>>) -> Result<()> {
+        let mount = &self.store.mount;
+        check_owner(mount.owner_id)?;
+        if mount.metadata_pending.get() {
+            return Err(Error::OperationPending);
+        }
+        // Resizes cannot run until every transfer completes.
+        let capacity = unsafe { spdk_blob_get_num_io_units(self.ptr.as_ptr()) };
+        if transfer.start >= transfer.end || transfer.end > capacity {
+            return Err(Error::InvalidArgument(
+                "transfer exceeds blob capacity".into(),
+            ));
+        }
+        let waiting = mount.waiting.borrow();
+        let earlier = queued.map_or(waiting.len(), |q| {
+            waiting
+                .iter()
+                .position(|w| Rc::ptr_eq(w, &q.waiter))
+                .expect("registered waiter")
+        });
+        if !mount.can_submit(transfer, &waiting[..earlier]) {
+            return Err(Error::OperationPending);
+        }
+        Ok(())
+    }
+
+    fn try_submit<B: DmaBuffer>(
+        &self,
+        write: bool,
+        buf: B,
+        offset: u64,
+    ) -> std::result::Result<BlobIo<B>, (Error, B)> {
+        let transfer = match self.byte_range(write, &buf, offset) {
+            Ok(t) => t,
+            Err(e) => return Err((e, buf)),
+        };
+        if let Err(e) = self.check_transfer(transfer, None) {
+            return Err((e, buf));
+        }
+        Ok(self.submit(transfer, buf))
+    }
+
+    async fn transfer_at<B: DmaBuffer>(
+        &self,
+        write: bool,
+        buf: B,
+        offset: u64,
+    ) -> BufResult<(), B> {
+        let transfer = match self.byte_range(write, &buf, offset) {
+            Ok(t) => t,
+            Err(e) => return BufResult(Err(e), buf),
+        };
+        let mount = &self.store.mount;
+        let mut queued: Option<Queued<'_>> = None;
+        let admission = poll_fn(|cx| {
+            match self.check_transfer(transfer, queued.as_ref()) {
+                Err(Error::OperationPending) => {}
+                outcome => return Poll::Ready(outcome),
+            }
+            let q = queued.get_or_insert_with(|| {
+                let waiter = Rc::new(Waiter {
+                    transfer,
+                    waker: Cell::default(),
+                });
+                mount.waiting.borrow_mut().push(waiter.clone());
+                Queued { mount, waiter }
+            });
+            q.waiter.waker.set(Some(cx.waker().clone()));
+            Poll::Pending
+        })
+        .await;
+        if let Err(e) = admission {
+            return BufResult(Err(e), buf);
+        }
+        let io = self.submit(transfer, buf);
+        drop(queued);
+        io.await
+    }
+
+    fn submit<B: DmaBuffer>(&self, transfer: Transfer, mut buf: B) -> BlobIo<B> {
+        let (tx, rx) = oneshot::channel();
+        let mount = self.store.mount.clone();
+        mount.transfers.borrow_mut().push(transfer);
+        let data = buf.dma_ptr().cast();
+        let done = move |r: Result<()>| {
+            {
+                let mut pending = mount.transfers.borrow_mut();
+                // Identical outstanding reads are interchangeable; remove just one.
+                let index = pending
+                    .iter()
+                    .position(|p| *p == transfer)
+                    .expect("submitted transfer");
+                pending.swap_remove(index);
+            }
+            mount.completed();
+            // A dropped future abandons the result, not the submitted DMA.
+            let _ = tx.send(BufResult(r, buf));
+        };
+        let op = if transfer.write {
             spdk_blob_io_write
         } else {
             spdk_blob_io_read
@@ -494,14 +721,14 @@ impl Blob<'_> {
                     self.ptr.as_ptr(),
                     self.store.mount.channel.as_ptr(),
                     data,
-                    offset,
-                    units,
+                    transfer.start,
+                    transfer.end - transfer.start,
                     cb,
                     ctx,
                 )
             },
             done,
         );
-        Ok(rx)
+        BlobIo(rx)
     }
 }
