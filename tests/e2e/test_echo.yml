@@ -13,15 +13,21 @@
         sleep: 5
         timeout: 300
 
+    - name: Wait for cloud-init to finish
+      ansible.builtin.command: cloud-init status --wait
+      changed_when: false
+
+    - name: Identify the guest release
+      ansible.builtin.setup:
+        gather_subset: ["!all", "distribution"]
+
+    - name: Require the Ubuntu 26.04 guest used for the SPDK package
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.distribution == "Ubuntu"
+          - ansible_facts.distribution_version == "26.04"
+
   tasks:
-    - name: Execute echo command
-      ansible.builtin.command: echo "Hello from Ansible on {{ inventory_hostname }}"
-      register: echo_result
-
-    - name: Display echo output
-      ansible.builtin.debug:
-        msg: "{{ echo_result.stdout }}"
-
     # SPDK deb installation with hash check
     - name: Get local SPDK deb checksum
       delegate_to: localhost
@@ -48,7 +54,6 @@
       ansible.builtin.apt:
         deb: "{{ spdk_deb_remote }}"
         state: present
-      when: not remote_deb_stat.stat.exists or remote_deb_stat.stat.checksum != local_deb_stat.stat.checksum
 
     # Check NVMe PCI device exists (before SPDK binding, /dev/nvme0n1 exists; after binding it disappears)
     - name: Check NVMe PCI device exists
@@ -178,13 +183,8 @@
         fail_msg: "spdk_lspci failed: {{ spdk_lspci_result.stderr }}"
         success_msg: "SPDK verified - spdk_lspci ran successfully"
 
-    - name: Count actual PCI devices from spdk_lspci
-      ansible.builtin.set_fact:
-        spdk_device_lines: "{{ spdk_lspci_result.stdout_lines | select('match', '^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\\.[0-9a-fA-F]') | list }}"
-
-    - name: Verify at least one device detected by SPDK
+    - name: Verify SPDK detected the guest NVMe controller
       ansible.builtin.assert:
         that:
-          - spdk_device_lines | length > 0
-        fail_msg: "No PCI devices detected by spdk_lspci"
-        success_msg: "SPDK detected {{ spdk_device_lines | length }} device(s): {{ spdk_device_lines }}"
+          - nvme_pci_addr.stdout in spdk_lspci_result.stdout.split()
+        fail_msg: "spdk_lspci did not report guest NVMe controller {{ nvme_pci_addr.stdout }}"

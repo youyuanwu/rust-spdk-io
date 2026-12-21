@@ -1,14 +1,13 @@
 # Terraform variables for QEMU/KVM VM
 
-libvirt_uri    = "qemu:///system"
-vm_name        = "test-vm"
-memory_mb      = 2048
-vcpu_count     = 2
-disk_size      = 10737418240 # 10 GB
-storage_pool   = "default"
-network_name   = "default"
-base_image_url = "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img"
-ssh_user       = "ubuntu"
+libvirt_uri  = "qemu:///system"
+vm_name      = "test-vm"
+memory_mb    = 2048
+vcpu_count   = 2
+disk_size    = 10737418240 # 10 GB
+storage_pool = "default"
+network_name = "default"
+ssh_user     = "ubuntu"
 
 # NVMe emulation (creates /dev/nvme0n1 in VM)
 nvme_enabled   = true

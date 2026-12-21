@@ -43,7 +43,7 @@ variable "network_name" {
 variable "base_image_url" {
   description = "URL or path to the base OS image"
   type        = string
-  default     = "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img"
+  default     = "https://cloud-images.ubuntu.com/releases/resolute/release/ubuntu-26.04-server-cloudimg-amd64.img"
 }
 
 variable "ssh_user" {

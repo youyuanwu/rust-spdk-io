@@ -121,7 +121,7 @@ resource "null_resource" "nvme_disk" {
 
   provisioner "local-exec" {
     interpreter = ["/bin/bash", "-c"]
-    command = <<-EOT
+    command     = <<-EOT
       set -e
       DISK_PATH="${local.nvme_disk_path}"
       DISK_SIZE_BYTES=${var.nvme_disk_size}
@@ -161,17 +161,17 @@ resource "libvirt_domain" "vm" {
   autostart   = true
 
   os = {
-    type      = "hvm"
-    type_arch = "x86_64"
+    type         = "hvm"
+    type_arch    = "x86_64"
+    type_machine = "pc" # The emulated NVMe controller below uses the i440fx pci.0 bus.
     boot_devices = [
       { dev = "hd" }
     ]
   }
 
   cpu = {
-    mode = var.use_kvm ? "host-passthrough" : "custom"
-    # Use Nehalem for TCG emulation - provides SSE4.2 needed by SPDK/DPDK built with --target-arch=nehalem
-    model = var.use_kvm ? null : "Nehalem"
+    # Resolute's amd64v3 toolchain can link x86-64-v3 binaries even with SPDK targeting Nehalem.
+    mode = var.use_kvm ? "host-passthrough" : "maximum"
   }
 
   devices = {
