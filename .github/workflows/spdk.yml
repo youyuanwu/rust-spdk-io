@@ -8,11 +8,8 @@ on:
 
 jobs:
   build:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        # Build the SPDK .deb on the same Ubuntu release as the E2E VM.
-        os: [ ubuntu-24.04 ]
+    # Match the QEMU guest's Ubuntu release for the native library ABIs.
+    runs-on: ubuntu-26.04
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: "sccache"
@@ -33,7 +30,7 @@ jobs:
     - name: Install dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y meson ninja-build python3-pyelftools
+        sudo apt-get install -y dpkg-dev meson ninja-build python3-pyelftools
 
     - name: Configure cmake
       run: cmake -S . -B build
@@ -47,16 +44,10 @@ jobs:
         cmake --build build --target configure_spdk
         cmake --build build --target build_spdk --parallel --verbose
 
-    - name: Debug - Check spdk_lspci dependencies
-      run: |
-        echo "=== ldd spdk_lspci ==="
-        ldd build/spdk-src/build/bin/spdk_lspci || true
-        echo "=== Check for isal ==="
-        ldd build/spdk-src/build/bin/spdk_lspci 2>&1 | grep -i isal || echo "No isal dependency found"
-
     - name: Build SPDK deb package
       run: |
         cmake --build build --target spdk_deb
+        dpkg-deb --field build/spdk_26.09_amd64.deb Depends
 
     - name: Upload SPDK deb artifact
       uses: actions/upload-artifact@v7
@@ -98,7 +89,7 @@ jobs:
 
   e2e-test:
     name: Run E2E Tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # Start immediately, don't wait for build - we'll wait for artifact later
     
     steps:
@@ -109,7 +100,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ansible qemu-system-x86 libvirt-daemon-system libvirt-clients virtinst cloud-image-utils
+          sudo apt-get install -y ansible qemu-system-x86 qemu-utils libvirt-daemon-system libvirt-clients virtinst cloud-image-utils
 
       - name: Install Terraform
         uses: hashicorp/setup-terraform@v4
@@ -178,7 +169,7 @@ jobs:
             fi
             
             # Check if build job failed
-            BUILD_STATUS=$(gh api repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs --jq '.jobs[] | select(.name == "build (ubuntu-24.04)") | .conclusion' 2>/dev/null)
+            BUILD_STATUS=$(gh api repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs --jq '.jobs[] | select(.name == "build") | .conclusion')
             if [ "$BUILD_STATUS" = "failure" ] || [ "$BUILD_STATUS" = "cancelled" ]; then
               echo "Build job failed or was cancelled!"
               exit 1

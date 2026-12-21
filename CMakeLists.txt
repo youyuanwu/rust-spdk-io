@@ -78,7 +78,7 @@ else()
 endif()
 
 # --without-dpdk selects SPDK's bundled DPDK rather than an external installation.
-# Use --target-arch=nehalem for broad compatibility (SSE4.2). QEMU TCG can emulate this.
+# Target Nehalem for SPDK; the distribution's linker inputs may require a newer CPU.
 # ISA-L is only used by crypto module (disabled via --without-crypto), so no libisal dependency
 # Note: SPDK does not support true out-of-tree builds - must build in source directory
 add_custom_target(configure_spdk

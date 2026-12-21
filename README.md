@@ -32,10 +32,11 @@ accessible via `pkg-config`; the Rust library links against it statically.
 ### Install SPDK (Ubuntu/Debian)
 
 ```bash
-# Option 1: Use pre-built package (if available)
-sudo dpkg -i spdk_26.09_amd64.deb
+# Option 1: Use the CI package on Ubuntu 26.04 amd64
+sudo apt install ./spdk_26.09_amd64.deb
 
 # Option 2: Build the pinned SDK from this repository
+sudo apt install dpkg-dev
 cmake -S . -B build
 sudo cmake --build build --target spdk_pkgdep
 cmake --build build --target configure_spdk
@@ -44,7 +45,11 @@ sudo cmake --build build --target spdk_install
 ```
 
 The Debian package stages SPDK's native SDK and its bundled dependencies
-under `/opt/spdk`; it does not install SPDK's Python package.
+under `/opt/spdk`; it does not install SPDK's Python package. The build
+uses `dpkg-shlibdeps` to match the native libraries on the build host.
+Build locally for other releases: Ubuntu 26.04 uses `libfuse3-4`, not
+the `libfuse3-3` ABI used by Ubuntu 24.04. CI installs and tests the
+package in an [Ubuntu 26.04 QEMU guest](tests/infra/Infra.md).
 
 Ensure `PKG_CONFIG_PATH` includes SPDK:
 ```bash

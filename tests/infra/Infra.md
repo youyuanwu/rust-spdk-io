@@ -4,17 +4,19 @@ Terraform configuration for provisioning QEMU/KVM virtual machines using the lib
 
 ## Features
 
-- **Ubuntu 24.04 LTS** (Noble) cloud image
+- **Ubuntu 26.04 LTS** (Resolute) amd64 cloud image, matching the CI package builder
 - **NVMe emulation** via QEMU command-line passthrough (appears as `/dev/nvme0n1`)
 - **Cloud-init** for automatic SSH key configuration
 - **KVM acceleration** is required in CI; local runs can opt into software emulation with `--no-kvm`.
+  KVM passes through the host CPU. Software emulation uses QEMU's maximum CPU
+  features because packages built on Ubuntu's amd64v3 variant can require x86-64-v3.
 - **CMake integration** for build system targets
 
 ## Prerequisites
 
 1. **Install libvirt and QEMU/KVM:**
    ```bash
-   sudo apt install qemu-kvm libvirt-daemon-system libvirt-dev virtinst qemu-utils
+   sudo apt install ansible qemu-system-x86 qemu-utils libvirt-daemon-system libvirt-clients virtinst cloud-image-utils
    ```
 
 2. **Add your user to the libvirt group:**

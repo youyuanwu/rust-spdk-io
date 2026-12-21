@@ -1,8 +1,6 @@
 set(SPDK_PKG_DIR ${CMAKE_CURRENT_BINARY_DIR}/spdk-pkg)
 set(SPDK_PKG_TEMPLATES_DIR ${CMAKE_CURRENT_LIST_DIR}/pkg)
 
-configure_file(${SPDK_PKG_TEMPLATES_DIR}/control.in spdk-control.txt @ONLY)
-
 if(SPDK_WITH_OCF)
     # SPDK lists spdk_ocfenv in spdk_bdev_modules.pc, but its install target is empty.
     execute_process(
@@ -23,7 +21,8 @@ add_custom_target(spdk_deb
     COMMAND $(MAKE) -C ${spdk_SOURCE_DIR} --assume-old=python DESTDIR=${SPDK_PKG_DIR} install
     ${OCF_INSTALL_COMMANDS}
     COMMAND install -d -m 755 ${SPDK_PKG_DIR}/DEBIAN
-    COMMAND install -m 644 spdk-control.txt ${SPDK_PKG_DIR}/DEBIAN/control
+    COMMAND ${CMAKE_COMMAND} -DSPDK_PKG_DIR=${SPDK_PKG_DIR} -DSPDK_VERSION=${SPDK_VERSION}
+            -P ${CMAKE_CURRENT_LIST_DIR}/spdk_control.cmake
     COMMAND install -m 755 ${SPDK_PKG_TEMPLATES_DIR}/postinst ${SPDK_PKG_TEMPLATES_DIR}/postrm ${SPDK_PKG_DIR}/DEBIAN/
     COMMAND install -Dm 644 ${SPDK_PKG_TEMPLATES_DIR}/spdk.conf ${SPDK_PKG_DIR}/etc/ld.so.conf.d/spdk.conf
     COMMAND install -Dm 644 ${SPDK_PKG_TEMPLATES_DIR}/spdk.sh ${SPDK_PKG_DIR}/etc/profile.d/spdk.sh
